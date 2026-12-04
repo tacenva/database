@@ -1,0 +1,282 @@
+name: Rewrite Release Notes
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  rewrite:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Rewrite all release notes
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { execFileSync } = require('node:child_process');
+
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const repositoryUrl = `https://github.com/${owner}/${repo}`;
+
+            const categories = {
+              Features: ['feat', 'init'],
+              Fixes: ['fix', 'patch', 'rev', 'fixing'],
+              Reverts: ['revert'],
+              Maintenance: ['chore'],
+            };
+
+            const categoryOrder = [
+              'Features',
+              'Fixes',
+              'Reverts',
+              'Maintenance',
+            ];
+
+            const contributorCache = new Map();
+
+            function categorize(commit) {
+              const match = commit.subject.match(
+                /^([a-z]+)(?:\([^)]*\))?!?:\s*(.*)$/i
+              );
+
+              if (!match) {
+                return null;
+              }
+
+              const prefix = match[1].toLowerCase();
+
+              return (
+                Object.entries(categories).find(([, prefixes]) =>
+                  prefixes.includes(prefix)
+                )?.[0] || null
+              );
+            }
+
+            function getCommits(range) {
+              const output = execFileSync(
+                'git',
+                [
+                  'log',
+                  '--no-merges',
+                  '--reverse',
+                  '--format=%H%x1f%s%x1f%an%x1e',
+                  range,
+                ],
+                { encoding: 'utf8' }
+              );
+
+              return output
+                .split('\x1e')
+                .filter(Boolean)
+                .map((entry) => {
+                  const [sha, subject, authorName] =
+                    entry.trim().split('\x1f');
+
+                  return {
+                    sha,
+                    subject: subject || '',
+                    authorName: authorName || '',
+                  };
+                });
+            }
+
+            async function getContributor(commit) {
+              if (contributorCache.has(commit.sha)) {
+                return contributorCache.get(commit.sha);
+              }
+
+              try {
+                const { data } = await github.rest.repos.getCommit({
+                  owner,
+                  repo,
+                  ref: commit.sha,
+                });
+
+                const contributor = data.author
+                  ? {
+                      name: data.author.login,
+                      url: `https://github.com/${data.author.login}`,
+                      avatar: data.author.avatar_url,
+                    }
+                  : null;
+
+                contributorCache.set(commit.sha, contributor);
+
+                return contributor;
+              } catch (error) {
+                core.warning(
+                  `Could not identify contributor for ${commit.sha}: ${error.message}`
+                );
+
+                contributorCache.set(commit.sha, null);
+
+                return null;
+              }
+            }
+
+            async function formatReleaseNotes(commits, previousTag, currentTag) {
+              const grouped = {};
+              const contributors = new Map();
+
+              for (const commit of commits) {
+                const contributor = await getContributor(commit);
+
+                if (contributor && !contributors.has(contributor.name)) {
+                  contributors.set(contributor.name, contributor);
+                }
+
+                const category = categorize(commit);
+
+                if (!category) {
+                  continue;
+                }
+
+                const message = commit.subject
+                  .replace(/^[a-z]+(?:\([^)]*\))?!?:\s*/i, '')
+                  .trim();
+
+                if (!message || message === '()') {
+                  continue;
+                }
+
+                if (!grouped[category]) {
+                  grouped[category] = [];
+                }
+
+                grouped[category].push(
+                  `- ${message} ([${commit.sha.slice(0, 7)}](${repositoryUrl}/commit/${commit.sha}))`
+                );
+              }
+
+              const sections = categoryOrder
+                .filter((category) => grouped[category]?.length)
+                .map((category) => {
+                  return [
+                    `### ${category}`,
+                    '',
+                    ...grouped[category],
+                  ].join('\n');
+                });
+
+              const contributorList = [...contributors.values()]
+                .sort((a, b) => a.name.localeCompare(b.name))
+                .map((contributor) => {
+                  return `<div align="left" style="display:inline-block; margin:8px;">
+                    <a href="${contributor.url}">
+                      <img src="${contributor.avatar}&size=64" width="64" height="64" alt="${contributor.name}" />
+                      <br />
+                      <sub>${contributor.name}</sub>
+                    </a>
+                  </div>`;
+                });
+
+              const fullChangelogUrl = previousTag
+                ? `${repositoryUrl}/compare/${previousTag}...${currentTag}`
+                : `${repositoryUrl}/commits/${currentTag}`;
+
+              return [
+                '## Changelog',
+                '',
+                sections.length
+                  ? sections.join('\n\n')
+                  : 'No categorized changes recorded for this release.',
+                '',
+                '## Contributors',
+                '',
+                contributorList.length
+                  ? `<p align="left">${contributorList.join('')}</p>`
+                  : 'No identified contributors.',
+                '',
+                `**Full Changelog**: [${previousTag ? `${previousTag}...${currentTag}` : currentTag}](${fullChangelogUrl})`,
+              ].join('\n');
+            }
+
+            const releases = await github.paginate(
+              github.rest.repos.listReleases,
+              {
+                owner,
+                repo,
+                per_page: 100,
+              }
+            );
+
+            const publishedReleases = releases
+              .filter((release) => !release.draft && release.published_at)
+              .sort((a, b) => {
+                return new Date(a.published_at) - new Date(b.published_at);
+              });
+
+            core.info(`Found ${publishedReleases.length} published releases.`);
+
+            for (let i = 0; i < publishedReleases.length; i++) {
+              const release = publishedReleases[i];
+              const previousRelease = publishedReleases[i - 1];
+
+              const currentTag = release.tag_name;
+              const previousTag = previousRelease?.tag_name;
+
+              core.info(`Processing ${release.name || currentTag}...`);
+
+              try {
+                execFileSync(
+                  'git',
+                  [
+                    'rev-parse',
+                    '--verify',
+                    '--end-of-options',
+                    `${currentTag}^{commit}`,
+                  ],
+                  { stdio: 'ignore' }
+                );
+
+                if (previousTag) {
+                  execFileSync(
+                    'git',
+                    [
+                      'rev-parse',
+                      '--verify',
+                      '--end-of-options',
+                      `${previousTag}^{commit}`,
+                    ],
+                    { stdio: 'ignore' }
+                  );
+                }
+
+                const range = previousTag
+                  ? `${previousTag}..${currentTag}`
+                  : currentTag;
+
+                const commits = getCommits(range);
+
+                const body = await formatReleaseNotes(
+                  commits,
+                  previousTag,
+                  currentTag
+                );
+
+                await github.rest.repos.updateRelease({
+                  owner,
+                  repo,
+                  release_id: release.id,
+                  body,
+                });
+
+                core.info(
+                  `Updated ${currentTag}: ${commits.length} commits processed.`
+                );
+              } catch (error) {
+                core.warning(
+                  `Failed to process ${currentTag}: ${error.message}`
+                );
+              }
+            }
+
+            core.info('Release notes rewriting completed.');
