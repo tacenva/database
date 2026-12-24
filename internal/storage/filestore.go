@@ -1,12 +1,15 @@
 package storage
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 )
 
 const fileExtension = ".tacenva"
+
+var errInvalidPath = errors.New("invalid path")
 
 type FileStore struct {
 	baseDir string
@@ -18,96 +21,126 @@ func NewFileStore(baseDir string) *FileStore {
 	}
 }
 
-func (fs *FileStore) Read(
-	filename string,
-) ([]byte, error) {
-	path := filepath.Join(
-		fs.baseDir,
-		normalizeFilename(filename),
-	)
+func (fs *FileStore) openRoot() (*os.Root, error) {
+	if strings.TrimSpace(fs.baseDir) == "" {
+		return nil, errInvalidPath
+	}
 
-	return os.ReadFile(path)
+	return os.OpenRoot(fs.baseDir)
 }
 
-func (fs *FileStore) Write(
-	filename string,
-	data []byte,
-) error {
-	path := filepath.Join(
-		fs.baseDir,
-		normalizeFilename(filename),
-	)
+func (fs *FileStore) Read(filename string) ([]byte, error) {
+	filename, err := normalizeFilename(filename)
+	if err != nil {
+		return nil, err
+	}
 
-	if err := os.MkdirAll(
-		filepath.Dir(path),
-		0700,
-	); err != nil {
+	root, err := fs.openRoot()
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+
+	return root.ReadFile(filename)
+}
+
+func (fs *FileStore) Write(filename string, data []byte) error {
+	filename, err := normalizeFilename(filename)
+	if err != nil {
 		return err
 	}
 
-	return os.WriteFile(
-		path,
-		data,
-		0600,
-	)
+	root, err := fs.openRoot()
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	dir := filepath.Dir(filename)
+
+	if dir != "." {
+		if err := root.MkdirAll(dir, 0700); err != nil {
+			return err
+		}
+	}
+
+	return root.WriteFile(filename, data, 0600)
 }
 
-func (fs *FileStore) Delete(
-	filename string,
-) error {
-	path := filepath.Join(
-		fs.baseDir,
-		normalizeFilename(filename),
-	)
+func (fs *FileStore) Delete(filename string) error {
+	filename, err := normalizeFilename(filename)
+	if err != nil {
+		return err
+	}
 
-	return os.Remove(path)
+	root, err := fs.openRoot()
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	return root.Remove(filename)
 }
 
-func (fs *FileStore) Rename(
-	oldName string,
-	newName string,
-) error {
-	oldPath := filepath.Join(
-		fs.baseDir,
-		normalizeFilename(oldName),
-	)
+func (fs *FileStore) Rename(oldName, newName string) error {
+	oldName, err := normalizeFilename(oldName)
+	if err != nil {
+		return err
+	}
 
-	newPath := filepath.Join(
-		fs.baseDir,
-		normalizeFilename(newName),
-	)
+	newName, err = normalizeFilename(newName)
+	if err != nil {
+		return err
+	}
 
-	return os.Rename(oldPath, newPath)
+	root, err := fs.openRoot()
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	return root.Rename(oldName, newName)
 }
 
-func (fs *FileStore) Exists(
-	filename string,
-) (bool, error) {
-	path := filepath.Join(
-		fs.baseDir,
-		normalizeFilename(filename),
-	)
+func (fs *FileStore) Exists(filename string) (bool, error) {
+	filename, err := normalizeFilename(filename)
+	if err != nil {
+		return false, err
+	}
 
-	_, err := os.Stat(path)
+	root, err := fs.openRoot()
+	if err != nil {
+		return false, err
+	}
+	defer root.Close()
+
+	_, err = root.Stat(filename)
 
 	if err == nil {
 		return true, nil
 	}
 
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
 
 	return false, err
 }
 
-func normalizeFilename(filename string) string {
-	if strings.HasSuffix(
-		filename,
-		fileExtension,
-	) {
-		return filename
+func normalizeFilename(filename string) (string, error) {
+	if strings.TrimSpace(filename) == "" {
+		return "", errInvalidPath
 	}
 
-	return filename + fileExtension
+	filename = filepath.Clean(filename)
+
+	if !filepath.IsLocal(filename) {
+		return "", errInvalidPath
+	}
+
+	if !strings.HasSuffix(filename, fileExtension) {
+		filename += fileExtension
+	}
+
+	return filename, nil
 }
