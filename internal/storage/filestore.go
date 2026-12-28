@@ -52,12 +52,22 @@ func (fs *FileStore) Write(filename string, data []byte) error {
 
 	root, err := fs.openRoot()
 	if err != nil {
-		return err
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+
+		if err := os.MkdirAll(fs.baseDir, 0700); err != nil {
+			return err
+		}
+
+		root, err = fs.openRoot()
+		if err != nil {
+			return err
+		}
 	}
 	defer root.Close()
 
 	dir := filepath.Dir(filename)
-
 	if dir != "." {
 		if err := root.MkdirAll(dir, 0700); err != nil {
 			return err
